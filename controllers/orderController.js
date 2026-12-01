@@ -1,18 +1,25 @@
 const { query, getClient } = require("../config/database");
 const { v4: uuidv4 } = require("uuid");
 const { createNotifications } = require("./notificationController");
+const {
+  DELIVERY_FEE,
+  PICKUP_FEE,
+  COD_MAX_ORDER,
+  isPickupArea,
+  isDoorArea,
+  getPickupAddress,
+} = require("../config/delivery");
+
+const PAYMENT_METHODS = ["mpesa", "card", "cod"];
+
+// 07xx / 01xx / +2547xx / 2541xx — spaces and dashes are ignored.
+const isValidPhone = (value) =>
+  /^(?:\+?254|0)[17]\d{8}$/.test(String(value || "").replace(/[\s-]/g, ""));
 
 // Create order (starts with 'pending' status, payment is separate)
 const createOrder = async (req, res) => {
   const client = await getClient();
   try {
-    console.log("[v0] createOrder: req.user =", {
-      id: req.user.id,
-      role: req.user.role,
-      email: req.user.email,
-    });
-
-    await client.query("BEGIN");
     const {
       shippingAddress,
       shippingPhone,
@@ -21,32 +28,76 @@ const createOrder = async (req, res) => {
       notes,
     } = req.body;
 
-    // Get cart items
+    // ---- Validate the request before touching the database ----
+    const method = paymentMethod || "mpesa";
+    if (!PAYMENT_METHODS.includes(method)) {
+      return res.status(400).json({ error: "Invalid payment method." });
+    }
+    const pickup = isPickupArea(deliveryAreaId);
+    if (!pickup && !isDoorArea(deliveryAreaId)) {
+      return res
+        .status(400)
+        .json({ error: "Please choose a valid delivery option." });
+    }
+    if (!isValidPhone(shippingPhone)) {
+      return res
+        .status(400)
+        .json({ error: "A valid phone number is required." });
+    }
+    // Pickup orders always use the station's own address (set here, not by the
+    // browser). Door delivery needs the customer's address.
+    let finalAddress;
+    if (pickup) {
+      finalAddress = getPickupAddress(deliveryAreaId);
+    } else {
+      if (typeof shippingAddress !== "string" || !shippingAddress.trim()) {
+        return res
+          .status(400)
+          .json({ error: "A delivery address is required." });
+      }
+      finalAddress = shippingAddress.trim().slice(0, 300);
+    }
+
+    await client.query("BEGIN");
+
+    // Get cart items. FOR UPDATE locks the product rows until this
+    // transaction ends, so two checkouts can't both take the last unit.
     const cartRes = await client.query(
-      `SELECT ci.*, p.name, p.price, p.thumbnail, p.vendor_id, p.quantity as stock_qty, vp.id as vendor_profile_id 
+      `SELECT ci.*, p.name, p.price, p.thumbnail, p.vendor_id,
+              p.quantity AS stock_qty, p.is_active,
+              vp.id AS vendor_profile_id
        FROM cart_items ci
        JOIN products p ON ci.product_id = p.id
        JOIN vendor_profiles vp ON p.vendor_id = vp.id
-       WHERE ci.user_id = $1`,
+       WHERE ci.user_id = $1
+       ORDER BY p.id
+       FOR UPDATE OF p`,
       [req.user.id],
     );
-
-    console.log("[v0] createOrder: cart items found =", cartRes.rows.length);
 
     if (cartRes.rows.length === 0) {
       await client.query("ROLLBACK");
       return res.status(400).json({ error: "Your cart is empty." });
     }
 
-    // Validate stock and build order items
+    // Validate availability and build order items
     const orderItems = [];
     let subtotal = 0;
 
     for (const item of cartRes.rows) {
+      if (!item.is_active) {
+        await client.query("ROLLBACK");
+        return res
+          .status(400)
+          .json({ error: `${item.name} is no longer available.` });
+      }
       if (item.stock_qty < item.quantity) {
         await client.query("ROLLBACK");
         return res.status(400).json({
-          error: `Insufficient stock for ${item.name}. Only ${item.stock_qty} available.`,
+          error:
+            item.stock_qty <= 0
+              ? `${item.name} is out of stock.`
+              : `Insufficient stock for ${item.name}. Only ${item.stock_qty} available.`,
         });
       }
 
@@ -64,16 +115,24 @@ const createOrder = async (req, res) => {
       });
     }
 
-    // Calculate totals
-    const shippingFee = subtotal > 5000 ? 0 : 0; ////was 300
+    // Totals. No free delivery: door delivery costs DELIVERY_FEE, collecting
+    // from a pickup station is free. Decided here, never taken from the client.
+    const shippingFee = pickup ? PICKUP_FEE : DELIVERY_FEE;
     const tax = 0;
     const total = subtotal + shippingFee + tax;
+
+    if (method === "cod" && total > COD_MAX_ORDER) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({
+        error: `Cash on Delivery is limited to orders up to KES ${COD_MAX_ORDER.toLocaleString("en-US")}.`,
+      });
+    }
+
     const orderNumber = `IG-${Date.now().toString(36).toUpperCase()}-${uuidv4().substring(0, 4).toUpperCase()}`;
 
-    // Determine initial status based on payment method
     // COD orders start as 'confirmed', others start as 'pending' (awaiting payment)
-    const initialStatus = paymentMethod === "cod" ? "confirmed" : "pending";
-    const initialPaymentStatus = paymentMethod === "cod" ? "unpaid" : "unpaid";
+    const initialStatus = method === "cod" ? "confirmed" : "pending";
+    const initialPaymentStatus = "unpaid";
 
     // Create order
     const orderRes = await client.query(
@@ -88,9 +147,9 @@ const createOrder = async (req, res) => {
         total,
         initialStatus,
         initialPaymentStatus,
-        paymentMethod || "mpesa",
+        method,
         "standard",
-        shippingAddress,
+        finalAddress,
         shippingPhone,
         deliveryAreaId,
         notes || null,
@@ -140,20 +199,20 @@ const createOrder = async (req, res) => {
       vendorIds,
       total,
     ).catch((err) => {
-      console.error("[v0] Failed to send notifications:", err);
+      console.error("Failed to send notifications:", err);
     });
 
     res.status(201).json({
       order: { ...order, items: orderItems },
       message:
-        paymentMethod === "cod"
+        method === "cod"
           ? "Order placed successfully. Pay on delivery."
           : "Order created. Please complete payment.",
     });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     console.error("Create order error:", err);
-    res.status(500).json({ error: err.message || "Failed to create order." });
+    res.status(500).json({ error: "Failed to create order." });
   } finally {
     client.release();
   }
@@ -255,8 +314,10 @@ const cancelOrder = async (req, res) => {
     await client.query("BEGIN");
 
     const { id } = req.params;
+    // FOR UPDATE: a double-click / second request waits here, then sees the
+    // order already cancelled instead of restoring the stock twice.
     const result = await client.query(
-      `SELECT * FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'pending_payment', 'payment_failed')`,
+      `SELECT * FROM orders WHERE id = $1 AND user_id = $2 AND status IN ('pending', 'pending_payment', 'payment_failed') FOR UPDATE`,
       [id, req.user.id],
     );
 
@@ -286,7 +347,7 @@ const cancelOrder = async (req, res) => {
     await client.query("COMMIT");
     res.json({ order: updated.rows[0] });
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => {});
     res.status(500).json({ error: "Failed to cancel order." });
   } finally {
     client.release();

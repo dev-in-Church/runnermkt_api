@@ -5,7 +5,6 @@ const {
   verifyPayment,
   webhookCallback,
 } = require("../controllers/paystackController");
-const { query } = require("../config/database");
 const router = express.Router();
 
 // Paystack payment routes
@@ -23,63 +22,13 @@ router.get(
   verifyPayment,
 );
 
+// Paystack webhook (called by Paystack, not a logged-in user — it is
+// authenticated by the x-paystack-signature header instead).
 router.post("/paystack-callback", webhookCallback);
 
-// Process card payment (kept for backward compatibility)
-router.post("/card", authenticate, authorize("customer"), async (req, res) => {
-  try {
-    const { orderId } = req.body;
-
-    if (!orderId) {
-      return res.status(400).json({ error: "Order ID is required." });
-    }
-
-    // Use Paystack initialization instead
-    return res.status(400).json({
-      error:
-        "Please use Paystack payment gateway. Call /api/payments/paystack-init instead.",
-    });
-  } catch (err) {
-    console.error("Card payment error:", err);
-    res.status(500).json({ error: "Payment processing failed." });
-  }
-});
-
-// Process COD order confirmation
-router.post("/cod", authenticate, authorize("customer"), async (req, res) => {
-  try {
-    const { orderId } = req.body;
-
-    if (!orderId) {
-      return res.status(400).json({ error: "Order ID is required." });
-    }
-
-    // Get order
-    const orderRes = await query(
-      "SELECT * FROM orders WHERE id = $1 AND user_id = $2",
-      [orderId, req.user.id],
-    );
-
-    if (orderRes.rows.length === 0) {
-      return res.status(404).json({ error: "Order not found." });
-    }
-
-    // For COD, we don't create a payment record until delivery
-    // Just update the order to confirmed
-    await query(
-      "UPDATE orders SET payment_method = 'cod', status = 'confirmed', updated_at = NOW() WHERE id = $1",
-      [orderId],
-    );
-
-    res.json({
-      success: true,
-      message:
-        "Cash on Delivery order confirmed. Payment will be collected upon delivery.",
-    });
-  } catch (err) {
-    console.error("COD order error:", err);
-    res.status(500).json({ error: "Order confirmation failed." });
-  }
-});
+// Removed: the old POST /cod route. It marked ANY of the caller's orders as
+// confirmed with no payment — including unpaid card/M-Pesa orders. Cash on
+// delivery orders are created (and confirmed) by POST /api/orders itself.
+// Removed: POST /card, which only ever returned an error.
 
 module.exports = router;
